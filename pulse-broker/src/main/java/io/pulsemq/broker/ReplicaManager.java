@@ -245,11 +245,33 @@ public class ReplicaManager implements Closeable {
         }
     }
 
+    public void appendControlBatch(TopicPartition tp, RecordBatch controlBatch) throws Exception {
+        PartitionLog pLog = logManager.getOrCreateLog(tp);
+        pLog.append(controlBatch);
+        PartitionState state = partitions.get(tp);
+        if (state != null) {
+            long newHw = pLog.logEndOffset();
+            pLog.updateHighWatermark(newHw);
+            state.checkDelayedProduces(newHw);
+        }
+    }
+
     public Map<TopicPartition, FetchResponse.PartitionFetchResult> readRecords(
             RequestHeader header,
             int maxWaitMs,
             int minBytes,
             int maxBytes,
+            Map<TopicPartition, FetchRequest.PartitionFetchData> partitionFetchData
+    ) {
+        return readRecords(header, maxWaitMs, minBytes, maxBytes, (byte) 0, partitionFetchData);
+    }
+
+    public Map<TopicPartition, FetchResponse.PartitionFetchResult> readRecords(
+            RequestHeader header,
+            int maxWaitMs,
+            int minBytes,
+            int maxBytes,
+            byte isolationLevel,
             Map<TopicPartition, FetchRequest.PartitionFetchData> partitionFetchData
     ) {
         Map<TopicPartition, FetchResponse.PartitionFetchResult> results = new HashMap<>(partitionFetchData.size());
@@ -293,10 +315,13 @@ public class ReplicaManager implements Closeable {
                     continue;
                 }
 
+                PartitionLog.IsolationLevel iso = (isolationLevel == 1) ?
+                        PartitionLog.IsolationLevel.READ_COMMITTED : PartitionLog.IsolationLevel.READ_UNCOMMITTED;
+
                 FileRecords fileRecords = partitionLog.read(
                         fetchOffset,
                         pfd.maxBytes(),
-                        PartitionLog.IsolationLevel.READ_UNCOMMITTED
+                        iso
                 );
 
                 byte[] bytes = null;
@@ -304,7 +329,31 @@ public class ReplicaManager implements Closeable {
                     java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(fileRecords.sizeInBytes());
                     fileRecords.channel().read(buf, fileRecords.position());
                     buf.flip();
-                    bytes = buf.array();
+
+                    if (isolationLevel == 1) {
+                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                        while (buf.hasRemaining()) {
+                            int batchStart = buf.position();
+                            RecordBatch batch = RecordBatch.readFrom(buf);
+                            if (batch == null) break;
+
+                            if (batch.isControlBatch() || partitionLog.isBatchAborted(batch.producerId(), batch.baseOffset())) {
+                                continue;
+                            }
+
+                            int batchEnd = buf.position();
+                            int len = batchEnd - batchStart;
+                            byte[] rawBatch = new byte[len];
+                            int mark = buf.position();
+                            buf.position(batchStart);
+                            buf.get(rawBatch);
+                            buf.position(mark);
+                            baos.write(rawBatch);
+                        }
+                        bytes = baos.toByteArray();
+                    } else {
+                        bytes = buf.array();
+                    }
                 }
 
                 results.put(tp, new FetchResponse.PartitionFetchResult(

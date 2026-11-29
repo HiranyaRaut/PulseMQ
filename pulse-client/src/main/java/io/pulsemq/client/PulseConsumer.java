@@ -1,6 +1,7 @@
 package io.pulsemq.client;
 
 import io.pulsemq.common.ErrorCode;
+import io.pulsemq.common.IsolationLevel;
 import io.pulsemq.common.Record;
 import io.pulsemq.common.RecordBatch;
 import io.pulsemq.common.TopicPartition;
@@ -15,27 +16,39 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Consumer client that polls topic partitions, parses RecordBatches, and commits offsets.
+ * Supports configurable isolation levels (READ_UNCOMMITTED vs READ_COMMITTED).
  */
 public class PulseConsumer implements Closeable {
 
     private final NetworkClient networkClient;
     private final String groupId;
     private final String clientId;
+    private final IsolationLevel isolationLevel;
     private final Set<TopicPartition> subscriptions = ConcurrentHashMap.newKeySet();
     private final Map<TopicPartition, Long> consumedOffsets = new ConcurrentHashMap<>();
 
     private String memberId = null;
     private int generationId = 0;
 
-    public PulseConsumer(String host, int port, String groupId, String clientId) throws InterruptedException {
+    public PulseConsumer(String host, int port, String groupId, String clientId, IsolationLevel isolationLevel)
+            throws InterruptedException {
         this.groupId = groupId;
         this.clientId = clientId;
+        this.isolationLevel = isolationLevel != null ? isolationLevel : IsolationLevel.READ_UNCOMMITTED;
         this.networkClient = new NetworkClient(host, port);
         this.networkClient.connect();
     }
 
+    public PulseConsumer(String host, int port, String groupId, String clientId) throws InterruptedException {
+        this(host, port, groupId, clientId, IsolationLevel.READ_UNCOMMITTED);
+    }
+
     public PulseConsumer(String host, int port, String groupId) throws InterruptedException {
-        this(host, port, groupId, "pulse-consumer-" + UUID.randomUUID());
+        this(host, port, groupId, "pulse-consumer-" + UUID.randomUUID(), IsolationLevel.READ_UNCOMMITTED);
+    }
+
+    public PulseConsumer(String host, int port, String groupId, IsolationLevel isolationLevel) throws InterruptedException {
+        this(host, port, groupId, "pulse-consumer-" + UUID.randomUUID(), isolationLevel);
     }
 
     public void subscribe(String topic) {
@@ -88,7 +101,7 @@ public class PulseConsumer implements Closeable {
 
         int correlationId = networkClient.nextCorrelationId();
         RequestHeader header = new RequestHeader(ApiKeys.FETCH, (short) 1, correlationId, clientId);
-        FetchRequest req = new FetchRequest(header, (int) timeout.toMillis(), 1, 1024 * 1024, fetchMap);
+        FetchRequest req = new FetchRequest(header, (int) timeout.toMillis(), 1, 1024 * 1024, isolationLevel.id(), fetchMap);
 
         try {
             FetchResponse resp = (FetchResponse) networkClient.send(req).get(timeout.toMillis() + 1000, TimeUnit.MILLISECONDS);
@@ -103,6 +116,11 @@ public class PulseConsumer implements Closeable {
                     while (buf.hasRemaining()) {
                         RecordBatch batch = RecordBatch.readFrom(buf);
                         if (batch == null) break;
+
+                        // Control records (markers) are internal and never delivered to consumers
+                        if (batch.isControlBatch()) {
+                            continue;
+                        }
 
                         for (Record r : batch.records()) {
                             long offset = r.offset();
@@ -138,25 +156,22 @@ public class PulseConsumer implements Closeable {
         Map<TopicPartition, OffsetCommitRequest.PartitionCommitData> commitMap = new HashMap<>();
         for (Map.Entry<TopicPartition, Long> entry : offsets.entrySet()) {
             commitMap.put(entry.getKey(), new OffsetCommitRequest.PartitionCommitData(entry.getValue(), ""));
-            consumedOffsets.put(entry.getKey(), entry.getValue());
         }
 
-        int correlationId = networkClient.nextCorrelationId();
-        RequestHeader header = new RequestHeader(ApiKeys.OFFSET_COMMIT, (short) 1, correlationId, clientId);
-        OffsetCommitRequest req = new OffsetCommitRequest(header, groupId, generationId, memberId, commitMap);
-
         try {
+            int correlationId = networkClient.nextCorrelationId();
+            RequestHeader header = new RequestHeader(ApiKeys.OFFSET_COMMIT, (short) 1, correlationId, clientId);
+            OffsetCommitRequest req = new OffsetCommitRequest(header, groupId, generationId, memberId, commitMap);
             networkClient.send(req).get(5, TimeUnit.SECONDS);
         } catch (Exception ignored) {}
     }
 
-    public long position(TopicPartition tp) {
-        return consumedOffsets.getOrDefault(tp, 0L);
+    public IsolationLevel isolationLevel() {
+        return isolationLevel;
     }
 
     @Override
     public void close() {
-        commitSync();
         networkClient.close();
     }
 }

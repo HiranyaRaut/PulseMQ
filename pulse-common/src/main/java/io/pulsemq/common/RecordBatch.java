@@ -118,8 +118,61 @@ public class RecordBatch {
         );
     }
 
+    public static final short ATTRIBUTE_IS_TRANSACTIONAL = 0x0010;
+    public static final short ATTRIBUTE_IS_CONTROL_BATCH = 0x0020;
+
     public CompressionType compressionType() {
         return CompressionType.fromId((byte) (attributes & 0x07));
+    }
+
+    public boolean isTransactional() {
+        return (attributes & ATTRIBUTE_IS_TRANSACTIONAL) != 0;
+    }
+
+    public boolean isControlBatch() {
+        return (attributes & ATTRIBUTE_IS_CONTROL_BATCH) != 0;
+    }
+
+    public ControlRecordType controlRecordType() {
+        if (!isControlBatch() || records.isEmpty()) {
+            return ControlRecordType.UNKNOWN;
+        }
+        Record r = records.get(0);
+        if (r.key() != null && r.key().length >= 4) {
+            ByteBuffer keyBuf = ByteBuffer.wrap(r.key());
+            short version = keyBuf.getShort();
+            short typeId = keyBuf.getShort();
+            return ControlRecordType.fromId(typeId);
+        }
+        return ControlRecordType.UNKNOWN;
+    }
+
+    public static RecordBatch createEndTxnMarker(
+            long baseOffset,
+            int leaderEpoch,
+            long producerId,
+            short producerEpoch,
+            ControlRecordType markerType
+    ) {
+        ByteBuffer keyBuf = ByteBuffer.allocate(4);
+        keyBuf.putShort((short) 0);
+        keyBuf.putShort(markerType.id());
+        byte[] keyBytes = keyBuf.array();
+
+        ByteBuffer valBuf = ByteBuffer.allocate(6);
+        valBuf.putShort((short) 0);
+        valBuf.putInt(0);
+        byte[] valBytes = valBuf.array();
+
+        Record controlRecord = new Record(baseOffset, System.currentTimeMillis(), keyBytes, valBytes);
+
+        return RecordBatch.builder(baseOffset)
+                .leaderEpoch(leaderEpoch)
+                .producer(producerId, producerEpoch, 0)
+                .transactional(true)
+                .controlBatch(true)
+                .append(controlRecord)
+                .build();
     }
 
     /**
@@ -313,11 +366,23 @@ public class RecordBatch {
         private long producerId = -1L;
         private short producerEpoch = 0;
         private int baseSequence = 0;
+        private boolean isTransactional = false;
+        private boolean isControlBatch = false;
         private CompressionType compressionType = CompressionType.NONE;
         private final List<Record> records = new ArrayList<>();
 
         public Builder(long baseOffset) {
             this.baseOffset = baseOffset;
+        }
+
+        public Builder transactional(boolean isTransactional) {
+            this.isTransactional = isTransactional;
+            return this;
+        }
+
+        public Builder controlBatch(boolean isControlBatch) {
+            this.isControlBatch = isControlBatch;
+            return this;
         }
 
         public Builder leaderEpoch(int epoch) {
@@ -366,6 +431,12 @@ public class RecordBatch {
 
             int lastOffsetDelta = records.size() - 1;
             short attributes = (short) (compressionType.id() & 0x07);
+            if (isTransactional) {
+                attributes |= ATTRIBUTE_IS_TRANSACTIONAL;
+            }
+            if (isControlBatch) {
+                attributes |= ATTRIBUTE_IS_CONTROL_BATCH;
+            }
 
             // Compute size
             // Header after batchLength: 4(epoch) + 1(magic) + 4(crc) + 2(attrs) + 4(delta) + 8(ts) + 8(maxTs) + 8(pid) + 2(pepoch) + 4(seq) + 4(count) = 49 bytes

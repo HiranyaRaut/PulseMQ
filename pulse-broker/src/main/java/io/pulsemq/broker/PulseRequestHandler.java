@@ -23,12 +23,13 @@ public class PulseRequestHandler {
     private final BrokerConfig config;
     private final ReplicaManager replicaManager;
     private final GroupCoordinator groupCoordinator;
+    private final TransactionCoordinator transactionCoordinator;
     private final io.pulsemq.consensus.ClusterMetadataController metadataController;
     private final io.pulsemq.broker.metrics.BrokerMetrics metrics;
     private final ExecutorService virtualThreadExecutor;
 
     public PulseRequestHandler(BrokerConfig config, ReplicaManager replicaManager, GroupCoordinator groupCoordinator) {
-        this(config, replicaManager, groupCoordinator, null, null);
+        this(config, replicaManager, groupCoordinator, null, null, null);
     }
 
     public PulseRequestHandler(
@@ -37,7 +38,7 @@ public class PulseRequestHandler {
             GroupCoordinator groupCoordinator,
             io.pulsemq.consensus.ClusterMetadataController metadataController
     ) {
-        this(config, replicaManager, groupCoordinator, metadataController, null);
+        this(config, replicaManager, groupCoordinator, null, metadataController, null);
     }
 
     public PulseRequestHandler(
@@ -47,9 +48,22 @@ public class PulseRequestHandler {
             io.pulsemq.consensus.ClusterMetadataController metadataController,
             io.pulsemq.broker.metrics.BrokerMetrics metrics
     ) {
+        this(config, replicaManager, groupCoordinator, null, metadataController, metrics);
+    }
+
+    public PulseRequestHandler(
+            BrokerConfig config,
+            ReplicaManager replicaManager,
+            GroupCoordinator groupCoordinator,
+            TransactionCoordinator transactionCoordinator,
+            io.pulsemq.consensus.ClusterMetadataController metadataController,
+            io.pulsemq.broker.metrics.BrokerMetrics metrics
+    ) {
         this.config = config;
         this.replicaManager = replicaManager;
         this.groupCoordinator = groupCoordinator;
+        this.transactionCoordinator = transactionCoordinator != null ?
+                transactionCoordinator : new TransactionCoordinator(replicaManager);
         this.metadataController = metadataController;
         this.metrics = metrics;
         this.virtualThreadExecutor = Executors.newVirtualThreadPerTaskExecutor();
@@ -101,7 +115,7 @@ public class PulseRequestHandler {
                     metrics.recordFetchRequest();
                 }
                 var results = replicaManager.readRecords(
-                        header, fetch.maxWaitMs(), fetch.minBytes(), fetch.maxBytes(), fetch.partitionData());
+                        header, fetch.maxWaitMs(), fetch.minBytes(), fetch.maxBytes(), fetch.isolationLevel(), fetch.partitionData());
                 if (metrics != null) {
                     for (Map.Entry<TopicPartition, FetchResponse.PartitionFetchResult> entry : results.entrySet()) {
                         byte[] data = entry.getValue().recordsData();
@@ -139,6 +153,42 @@ public class PulseRequestHandler {
             case OFFSET_FETCH -> {
                 OffsetFetchRequest of = (OffsetFetchRequest) request;
                 yield CompletableFuture.completedFuture(groupCoordinator.handleOffsetFetch(of));
+            }
+            case INIT_PRODUCER_ID -> {
+                InitProducerIdRequest initReq = (InitProducerIdRequest) request;
+                var res = transactionCoordinator.initProducerId(initReq.transactionalId(), initReq.transactionTimeoutMs());
+                yield CompletableFuture.completedFuture(new InitProducerIdResponse(
+                        new ResponseHeader(header.correlationId()),
+                        res.errorCode(),
+                        res.producerId(),
+                        res.producerEpoch()
+                ));
+            }
+            case ADD_PARTITIONS_TO_TXN -> {
+                AddPartitionsToTxnRequest addReq = (AddPartitionsToTxnRequest) request;
+                var errors = transactionCoordinator.addPartitionsToTxn(
+                        addReq.transactionalId(),
+                        addReq.producerId(),
+                        addReq.producerEpoch(),
+                        addReq.partitions()
+                );
+                yield CompletableFuture.completedFuture(new AddPartitionsToTxnResponse(
+                        new ResponseHeader(header.correlationId()),
+                        errors
+                ));
+            }
+            case END_TXN -> {
+                EndTxnRequest endReq = (EndTxnRequest) request;
+                ErrorCode code = transactionCoordinator.endTxn(
+                        endReq.transactionalId(),
+                        endReq.producerId(),
+                        endReq.producerEpoch(),
+                        endReq.isCommit()
+                );
+                yield CompletableFuture.completedFuture(new EndTxnResponse(
+                        new ResponseHeader(header.correlationId()),
+                        code
+                ));
             }
             default -> throw new UnsupportedOperationException("Unsupported ApiKey: " + header.apiKey());
         };

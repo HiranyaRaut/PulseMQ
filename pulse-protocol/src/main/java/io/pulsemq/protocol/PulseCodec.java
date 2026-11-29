@@ -33,6 +33,9 @@ public final class PulseCodec {
             case HEARTBEAT -> HeartbeatRequest.readFrom(header, in);
             case CREATE_TOPICS -> CreateTopicsRequest.readFrom(header, in);
             case DELETE_TOPICS -> DeleteTopicsRequest.readFrom(header, in);
+            case INIT_PRODUCER_ID -> InitProducerIdRequest.readFrom(header, in);
+            case ADD_PARTITIONS_TO_TXN -> AddPartitionsToTxnRequest.readFrom(header, in);
+            case END_TXN -> EndTxnRequest.readFrom(header, in);
             default -> throw new UnsupportedOperationException("Unsupported Request ApiKey: " + header.apiKey());
         };
     }
@@ -61,6 +64,9 @@ public final class PulseCodec {
             case HEARTBEAT -> HeartbeatResponse.readFrom(header, in);
             case CREATE_TOPICS -> CreateTopicsResponse.readFrom(header, in);
             case DELETE_TOPICS -> DeleteTopicsResponse.readFrom(header, in);
+            case INIT_PRODUCER_ID -> InitProducerIdResponse.readFrom(header, in);
+            case ADD_PARTITIONS_TO_TXN -> AddPartitionsToTxnResponse.readFrom(header, in);
+            case END_TXN -> EndTxnResponse.readFrom(header, in);
             default -> throw new UnsupportedOperationException("Unsupported Response ApiKey: " + apiKey);
         };
     }

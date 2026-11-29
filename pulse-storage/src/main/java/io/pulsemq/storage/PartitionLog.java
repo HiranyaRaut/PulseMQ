@@ -29,6 +29,9 @@ public class PartitionLog implements Closeable {
     private final ConcurrentSkipListMap<Long, LogSegment> segments = new ConcurrentSkipListMap<>();
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
 
+    private final java.util.concurrent.ConcurrentMap<Long, Long> openTransactions = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.List<AbortedTxn> abortedTransactions = new java.util.concurrent.CopyOnWriteArrayList<>();
+
     private volatile LogSegment activeSegment;
     private volatile long logStartOffset = 0L;
     private volatile long highWatermark = 0L;
@@ -108,6 +111,39 @@ public class PartitionLog implements Closeable {
         }
     }
 
+    public long lastStableOffset() {
+        rwLock.readLock().lock();
+        try {
+            if (openTransactions.isEmpty()) {
+                return highWatermark;
+            }
+            long minFirstOffset = Long.MAX_VALUE;
+            for (Long firstOffset : openTransactions.values()) {
+                if (firstOffset < minFirstOffset) {
+                    minFirstOffset = firstOffset;
+                }
+            }
+            return Math.min(highWatermark, minFirstOffset);
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    public record AbortedTxn(long producerId, long firstOffset, long lastOffset) {}
+
+    public boolean isBatchAborted(long producerId, long baseOffset) {
+        for (AbortedTxn txn : abortedTransactions) {
+            if (txn.producerId() == producerId && baseOffset >= txn.firstOffset() && baseOffset <= txn.lastOffset()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public List<AbortedTxn> abortedTransactions() {
+        return Collections.unmodifiableList(abortedTransactions);
+    }
+
     /**
      * Appends a batch of records to the active segment, rolling a new segment if necessary.
      */
@@ -127,6 +163,21 @@ public class PartitionLog implements Closeable {
 
             activeSegment.append(batchToAppend);
 
+            if (batchToAppend.isControlBatch()) {
+                io.pulsemq.common.ControlRecordType type = batchToAppend.controlRecordType();
+                Long firstOffset = openTransactions.remove(batchToAppend.producerId());
+                if (type == io.pulsemq.common.ControlRecordType.ABORT) {
+                    long start = (firstOffset != null) ? firstOffset : batchToAppend.baseOffset();
+                    abortedTransactions.add(new AbortedTxn(batchToAppend.producerId(), start, batchToAppend.baseOffset()));
+                    log.info("Partition {}: Registered ABORT marker for producerId={}, range=[{}, {}]",
+                            topicPartition, batchToAppend.producerId(), start, batchToAppend.baseOffset());
+                } else if (type == io.pulsemq.common.ControlRecordType.COMMIT) {
+                    log.info("Partition {}: Registered COMMIT marker for producerId={}", topicPartition, batchToAppend.producerId());
+                }
+            } else if (batchToAppend.isTransactional()) {
+                openTransactions.putIfAbsent(batchToAppend.producerId(), batchToAppend.baseOffset());
+            }
+
             return new LogAppendResult(
                     batchToAppend.baseOffset(),
                     batchToAppend.lastOffset(),
@@ -145,7 +196,7 @@ public class PartitionLog implements Closeable {
         rwLock.readLock().lock();
         try {
             ensureOpen();
-            long maxReadableOffset = (isolationLevel == IsolationLevel.READ_COMMITTED) ? highWatermark : logEndOffset();
+            long maxReadableOffset = (isolationLevel == IsolationLevel.READ_COMMITTED) ? lastStableOffset() : logEndOffset();
 
             if (startOffset < logStartOffset || startOffset > maxReadableOffset) {
                 return new FileRecords(activeSegment.logFile() != null ? activeSegment.read(startOffset, 0).channel() : null, 0, 0);

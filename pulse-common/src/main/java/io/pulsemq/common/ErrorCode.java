@@ -20,7 +20,11 @@ public enum ErrorCode {
     MESSAGE_TOO_LARGE((short) 13, "Batch or record exceeds configured maximum size"),
     LEADER_NOT_AVAILABLE((short) 14, "Partition leader is not currently available"),
     TOPIC_ALREADY_EXISTS((short) 15, "Topic with this name already exists in cluster"),
-    INVALID_REPLICATION_FACTOR((short) 16, "Replication factor is invalid or exceeds available brokers");
+    INVALID_REPLICATION_FACTOR((short) 16, "Replication factor is invalid or exceeds available brokers"),
+    INVALID_PRODUCER_EPOCH((short) 47, "Producer epoch is invalid or older than current epoch"),
+    PRODUCER_FENCED((short) 48, "Producer has been fenced by a newer producer with the same transactional ID"),
+    INVALID_TXN_STATE((short) 49, "Transaction state is invalid for the requested operation"),
+    TRANSACTION_COORDINATOR_FENCED((short) 50, "Transaction coordinator has been fenced");
 
     private final short code;
     private final String description;

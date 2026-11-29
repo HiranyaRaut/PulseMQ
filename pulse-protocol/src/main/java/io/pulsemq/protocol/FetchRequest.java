@@ -12,8 +12,19 @@ public record FetchRequest(
         int maxWaitMs,
         int minBytes,
         int maxBytes,
+        byte isolationLevel,
         Map<TopicPartition, PartitionFetchData> partitionData
 ) implements PulseRequest {
+
+    public FetchRequest(
+            RequestHeader header,
+            int maxWaitMs,
+            int minBytes,
+            int maxBytes,
+            Map<TopicPartition, PartitionFetchData> partitionData
+    ) {
+        this(header, maxWaitMs, minBytes, maxBytes, (byte) 0, partitionData);
+    }
 
     public record PartitionFetchData(long fetchOffset, int maxBytes) {}
 
@@ -22,6 +33,7 @@ public record FetchRequest(
         out.writeInt(maxWaitMs);
         out.writeInt(minBytes);
         out.writeInt(maxBytes);
+        out.writeByte(isolationLevel);
         out.writeInt(partitionData.size());
 
         for (Map.Entry<TopicPartition, PartitionFetchData> entry : partitionData.entrySet()) {
@@ -41,6 +53,7 @@ public record FetchRequest(
         int maxWaitMs = in.readInt();
         int minBytes = in.readInt();
         int maxBytes = in.readInt();
+        byte isolationLevel = in.readableBytes() > 0 ? in.readByte() : 0;
         int numPartitions = in.readInt();
 
         Map<TopicPartition, PartitionFetchData> partitionData = new HashMap<>(numPartitions);
@@ -57,6 +70,6 @@ public record FetchRequest(
             partitionData.put(new TopicPartition(topic, partition), new PartitionFetchData(fetchOffset, partMaxBytes));
         }
 
-        return new FetchRequest(header, maxWaitMs, minBytes, maxBytes, partitionData);
+        return new FetchRequest(header, maxWaitMs, minBytes, maxBytes, isolationLevel, partitionData);
     }
 }

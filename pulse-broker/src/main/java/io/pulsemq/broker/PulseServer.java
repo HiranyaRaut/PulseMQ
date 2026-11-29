@@ -34,6 +34,7 @@ public class PulseServer implements Closeable {
     private final ReplicaManager replicaManager;
     private final ReplicaFetcherManager replicaFetcherManager;
     private final GroupCoordinator groupCoordinator;
+    private final TransactionCoordinator transactionCoordinator;
     private final ClusterMetadataStateMachine stateMachine;
     private final RaftNode raftNode;
     private final ClusterMetadataController metadataController;
@@ -57,6 +58,7 @@ public class PulseServer implements Closeable {
         this.replicaManager = new ReplicaManager(config, logManager);
         this.replicaFetcherManager = new ReplicaFetcherManager(config, replicaManager);
         this.groupCoordinator = new GroupCoordinator(replicaManager);
+        this.transactionCoordinator = new TransactionCoordinator(replicaManager);
         this.stateMachine = new ClusterMetadataStateMachine();
         this.raftNode = new RaftNode(config.brokerId(), raftPeers, stateMachine);
         this.metadataController = new ClusterMetadataController(raftNode, stateMachine);
@@ -72,7 +74,7 @@ public class PulseServer implements Closeable {
         );
         this.metricsServer = config.metricsEnabled() ?
                 new io.pulsemq.broker.metrics.PrometheusMetricsServer(config.host(), config.metricsPort(), metrics) : null;
-        this.requestHandler = new PulseRequestHandler(config, replicaManager, groupCoordinator, metadataController, metrics);
+        this.requestHandler = new PulseRequestHandler(config, replicaManager, groupCoordinator, transactionCoordinator, metadataController, metrics);
     }
 
     private void onMetadataChanged(MetadataImage newImage) {
@@ -189,6 +191,10 @@ public class PulseServer implements Closeable {
         return metricsServer;
     }
 
+    public TransactionCoordinator transactionCoordinator() {
+        return transactionCoordinator;
+    }
+
     public int metricsPort() {
         return metricsServer != null ? metricsServer.boundPort() : -1;
     }
@@ -220,6 +226,7 @@ public class PulseServer implements Closeable {
         metadataController.close();
         raftNode.close();
         requestHandler.close();
+        transactionCoordinator.close();
         replicaFetcherManager.close();
         groupCoordinator.close();
         replicaManager.close();

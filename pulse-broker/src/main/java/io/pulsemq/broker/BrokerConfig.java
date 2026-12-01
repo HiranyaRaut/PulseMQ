@@ -15,7 +15,9 @@ public record BrokerConfig(
         int minInsyncReplicas,
         long replicaLagTimeMaxMs,
         boolean metricsEnabled,
-        int metricsPort
+        int metricsPort,
+        boolean gatewayEnabled,
+        int gatewayPort
 ) {
     public static final String DEFAULT_HOST = "127.0.0.1";
     public static final int DEFAULT_PORT = 9092;
@@ -25,6 +27,8 @@ public record BrokerConfig(
     public static final long DEFAULT_REPLICA_LAG_TIME_MAX_MS = 10000L;
     public static final boolean DEFAULT_METRICS_ENABLED = true;
     public static final int DEFAULT_METRICS_PORT = 9090;
+    public static final boolean DEFAULT_GATEWAY_ENABLED = true;
+    public static final int DEFAULT_GATEWAY_PORT = 8080;
 
     public BrokerConfig(
             int brokerId,
@@ -37,7 +41,25 @@ public record BrokerConfig(
             long replicaLagTimeMaxMs
     ) {
         this(brokerId, host, port, logDir, defaultPartitions, defaultReplicationFactor, minInsyncReplicas,
-                replicaLagTimeMaxMs, DEFAULT_METRICS_ENABLED, port == 0 ? 0 : DEFAULT_METRICS_PORT);
+                replicaLagTimeMaxMs, DEFAULT_METRICS_ENABLED, port == 0 ? 0 : DEFAULT_METRICS_PORT,
+                DEFAULT_GATEWAY_ENABLED, port == 0 ? 0 : DEFAULT_GATEWAY_PORT);
+    }
+
+    public BrokerConfig(
+            int brokerId,
+            String host,
+            int port,
+            File logDir,
+            int defaultPartitions,
+            int defaultReplicationFactor,
+            int minInsyncReplicas,
+            long replicaLagTimeMaxMs,
+            boolean metricsEnabled,
+            int metricsPort
+    ) {
+        this(brokerId, host, port, logDir, defaultPartitions, defaultReplicationFactor, minInsyncReplicas,
+                replicaLagTimeMaxMs, metricsEnabled, metricsPort,
+                DEFAULT_GATEWAY_ENABLED, port == 0 ? 0 : DEFAULT_GATEWAY_PORT);
     }
 
     public static BrokerConfig createDefault(int brokerId, File logDir) {

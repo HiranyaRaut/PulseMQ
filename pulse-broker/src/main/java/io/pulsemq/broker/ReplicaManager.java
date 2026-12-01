@@ -331,11 +331,12 @@ public class ReplicaManager implements Closeable {
                     buf.flip();
 
                     if (isolationLevel == 1) {
+                        long lso = partitionLog.lastStableOffset();
                         java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
                         while (buf.hasRemaining()) {
                             int batchStart = buf.position();
                             RecordBatch batch = RecordBatch.readFrom(buf);
-                            if (batch == null) break;
+                            if (batch == null || batch.lastOffset() >= lso) break;
 
                             if (batch.isControlBatch() || partitionLog.isBatchAborted(batch.producerId(), batch.baseOffset())) {
                                 continue;

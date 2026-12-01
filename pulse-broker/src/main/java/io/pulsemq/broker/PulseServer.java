@@ -41,6 +41,7 @@ public class PulseServer implements Closeable {
     private final PulseRequestHandler requestHandler;
     private final io.pulsemq.broker.metrics.BrokerMetrics metrics;
     private final io.pulsemq.broker.metrics.PrometheusMetricsServer metricsServer;
+    private final io.pulsemq.broker.gateway.HttpGatewayServer gatewayServer;
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -74,6 +75,8 @@ public class PulseServer implements Closeable {
         );
         this.metricsServer = config.metricsEnabled() ?
                 new io.pulsemq.broker.metrics.PrometheusMetricsServer(config.host(), config.metricsPort(), metrics) : null;
+        this.gatewayServer = config.gatewayEnabled() ?
+                new io.pulsemq.broker.gateway.HttpGatewayServer(config, replicaManager, groupCoordinator, metadataController, metrics) : null;
         this.requestHandler = new PulseRequestHandler(config, replicaManager, groupCoordinator, transactionCoordinator, metadataController, metrics);
     }
 
@@ -132,6 +135,14 @@ public class PulseServer implements Closeable {
                 metricsServer.start();
             } catch (Exception e) {
                 log.error("Failed to start Prometheus metrics server", e);
+            }
+        }
+
+        if (gatewayServer != null) {
+            try {
+                gatewayServer.start();
+            } catch (Exception e) {
+                log.error("Failed to start HTTP/WebSocket gateway server", e);
             }
         }
 
@@ -199,6 +210,14 @@ public class PulseServer implements Closeable {
         return metricsServer != null ? metricsServer.boundPort() : -1;
     }
 
+    public io.pulsemq.broker.gateway.HttpGatewayServer gatewayServer() {
+        return gatewayServer;
+    }
+
+    public int gatewayPort() {
+        return gatewayServer != null ? gatewayServer.boundPort() : -1;
+    }
+
     @Override
     public synchronized void close() {
         if (!running) return;
@@ -206,6 +225,9 @@ public class PulseServer implements Closeable {
 
         log.info("Stopping PulseMQ Broker [{}]...", config.brokerId());
 
+        if (gatewayServer != null) {
+            gatewayServer.close();
+        }
         if (metricsServer != null) {
             metricsServer.close();
         }

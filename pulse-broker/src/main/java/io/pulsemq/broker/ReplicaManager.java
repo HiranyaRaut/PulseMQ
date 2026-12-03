@@ -31,6 +31,7 @@ public class ReplicaManager implements Closeable {
     private final LogManager logManager;
     private final Map<TopicPartition, PartitionState> partitions = new ConcurrentHashMap<>();
     private final ScheduledExecutorService isrExpirationScheduler;
+    private volatile io.pulsemq.broker.schema.SchemaRegistry schemaRegistry;
 
     public static class PartitionState {
         private final TopicPartition tp;
@@ -139,6 +140,14 @@ public class ReplicaManager implements Closeable {
         );
     }
 
+    public void setSchemaRegistry(io.pulsemq.broker.schema.SchemaRegistry schemaRegistry) {
+        this.schemaRegistry = schemaRegistry;
+    }
+
+    public io.pulsemq.broker.schema.SchemaRegistry schemaRegistry() {
+        return schemaRegistry;
+    }
+
     public void checkIsrExpirations() {
         for (PartitionState state : partitions.values()) {
             if (state.isLeader(config.brokerId())) {
@@ -183,6 +192,17 @@ public class ReplicaManager implements Closeable {
                 immediateResults.put(tp, new ProduceResponse.PartitionProduceResult(
                         ErrorCode.NOT_ENOUGH_REPLICAS, -1L, -1L));
                 continue;
+            }
+
+            if (schemaRegistry != null) {
+                var validation = schemaRegistry.validateBatch(tp.topic(), batch);
+                if (validation.errorCode() != ErrorCode.NONE) {
+                    log.warn("Schema validation rejected produce to {}: {} - {}",
+                            tp, validation.errorCode(), validation.errorMessage());
+                    immediateResults.put(tp, new ProduceResponse.PartitionProduceResult(
+                            validation.errorCode(), -1L, -1L));
+                    continue;
+                }
             }
 
             try {

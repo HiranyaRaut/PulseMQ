@@ -35,6 +35,7 @@ public class PulseServer implements Closeable {
     private final ReplicaFetcherManager replicaFetcherManager;
     private final GroupCoordinator groupCoordinator;
     private final TransactionCoordinator transactionCoordinator;
+    private final io.pulsemq.broker.schema.SchemaRegistry schemaRegistry;
     private final ClusterMetadataStateMachine stateMachine;
     private final RaftNode raftNode;
     private final ClusterMetadataController metadataController;
@@ -60,6 +61,8 @@ public class PulseServer implements Closeable {
         this.replicaFetcherManager = new ReplicaFetcherManager(config, replicaManager);
         this.groupCoordinator = new GroupCoordinator(replicaManager);
         this.transactionCoordinator = new TransactionCoordinator(replicaManager);
+        this.schemaRegistry = new io.pulsemq.broker.schema.SchemaRegistry(new java.io.File(config.logDir(), "__schemas"));
+        this.replicaManager.setSchemaRegistry(this.schemaRegistry);
         this.stateMachine = new ClusterMetadataStateMachine();
         this.raftNode = new RaftNode(config.brokerId(), raftPeers, stateMachine);
         this.metadataController = new ClusterMetadataController(raftNode, stateMachine);
@@ -76,7 +79,7 @@ public class PulseServer implements Closeable {
         this.metricsServer = config.metricsEnabled() ?
                 new io.pulsemq.broker.metrics.PrometheusMetricsServer(config.host(), config.metricsPort(), metrics) : null;
         this.gatewayServer = config.gatewayEnabled() ?
-                new io.pulsemq.broker.gateway.HttpGatewayServer(config, replicaManager, groupCoordinator, metadataController, metrics) : null;
+                new io.pulsemq.broker.gateway.HttpGatewayServer(config, replicaManager, groupCoordinator, metadataController, metrics, schemaRegistry) : null;
         this.requestHandler = new PulseRequestHandler(config, replicaManager, groupCoordinator, transactionCoordinator, metadataController, metrics);
     }
 
@@ -204,6 +207,10 @@ public class PulseServer implements Closeable {
 
     public TransactionCoordinator transactionCoordinator() {
         return transactionCoordinator;
+    }
+
+    public io.pulsemq.broker.schema.SchemaRegistry schemaRegistry() {
+        return schemaRegistry;
     }
 
     public int metricsPort() {

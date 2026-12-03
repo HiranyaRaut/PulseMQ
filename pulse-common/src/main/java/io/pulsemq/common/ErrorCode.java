@@ -24,7 +24,11 @@ public enum ErrorCode {
     INVALID_PRODUCER_EPOCH((short) 47, "Producer epoch is invalid or older than current epoch"),
     PRODUCER_FENCED((short) 48, "Producer has been fenced by a newer producer with the same transactional ID"),
     INVALID_TXN_STATE((short) 49, "Transaction state is invalid for the requested operation"),
-    TRANSACTION_COORDINATOR_FENCED((short) 50, "Transaction coordinator has been fenced");
+    TRANSACTION_COORDINATOR_FENCED((short) 50, "Transaction coordinator has been fenced"),
+    SCHEMA_VALIDATION_FAILED((short) 51, "Record payload failed schema validation"),
+    INCOMPATIBLE_SCHEMA((short) 52, "Schema is incompatible with previous versions for subject"),
+    SCHEMA_NOT_FOUND((short) 53, "Requested schema or subject was not found"),
+    INVALID_SCHEMA((short) 54, "Schema definition is malformed or unsupported");
 
     private final short code;
     private final String description;

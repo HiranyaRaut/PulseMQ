@@ -1,9 +1,9 @@
-package io.pulsemq.broker.gateway;
+package io.pulsemq.common;
 
 import java.util.*;
 
 /**
- * Zero-dependency RFC 8259 JSON parser and serializer for HTTP/WebSocket gateway payloads.
+ * Zero-dependency RFC 8259 JSON parser and serializer shared across PulseMQ modules.
  */
 public final class JsonUtils {
 
@@ -15,7 +15,6 @@ public final class JsonUtils {
         return sb.toString();
     }
 
-    @SuppressWarnings("unchecked")
     private static void writeJson(StringBuilder sb, Object value) {
         switch (value) {
             case null -> sb.append("null");
@@ -329,8 +328,7 @@ public final class JsonUtils {
             if (isFloat) {
                 return Double.parseDouble(numStr);
             }
-            long val = Long.parseLong(numStr);
-            return val;
+            return Long.parseLong(numStr);
         }
 
         void expect(char expected) {

@@ -131,7 +131,8 @@ public class PulseConsumer implements Closeable {
                                         offset,
                                         r.timestamp(),
                                         r.key(),
-                                        r.value()
+                                        r.value(),
+                                        r.headers()
                                 ));
                                 consumedOffsets.put(tp, offset + 1);
                             }

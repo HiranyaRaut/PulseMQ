@@ -42,7 +42,7 @@ public class ProducerBatch {
             return false;
         }
 
-        builder.append(new Record(record.key(), record.value()));
+        builder.append(new Record(-1L, System.currentTimeMillis(), record.key(), record.value(), record.headers()));
         futures.add(future);
         approximateBytes += recordSize;
         return true;

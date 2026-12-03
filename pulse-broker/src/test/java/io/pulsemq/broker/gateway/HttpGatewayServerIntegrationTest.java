@@ -6,6 +6,7 @@ import io.pulsemq.client.ConsumerRecord;
 import io.pulsemq.client.ProducerRecord;
 import io.pulsemq.client.PulseConsumer;
 import io.pulsemq.client.PulseProducer;
+import io.pulsemq.common.JsonUtils;
 import io.pulsemq.common.TopicPartition;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;

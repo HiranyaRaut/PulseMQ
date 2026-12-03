@@ -13,11 +13,19 @@ import io.pulsemq.broker.BrokerConfig;
 import io.pulsemq.broker.GroupCoordinator;
 import io.pulsemq.broker.ReplicaManager;
 import io.pulsemq.broker.metrics.BrokerMetrics;
+import io.pulsemq.broker.schema.SchemaRegistry;
+import io.pulsemq.broker.schema.SchemaVersion;
 import io.pulsemq.common.ErrorCode;
+import io.pulsemq.common.Header;
 import io.pulsemq.common.IsolationLevel;
+import io.pulsemq.common.JsonUtils;
 import io.pulsemq.common.Record;
 import io.pulsemq.common.RecordBatch;
 import io.pulsemq.common.TopicPartition;
+import io.pulsemq.common.schema.CompatibilityMode;
+import io.pulsemq.common.schema.JsonSchemaValidator;
+import io.pulsemq.common.schema.SchemaConstants;
+import io.pulsemq.common.schema.SchemaType;
 import io.pulsemq.consensus.ClusterMetadataController;
 import io.pulsemq.consensus.MetadataImage;
 import io.pulsemq.protocol.*;
@@ -47,6 +55,7 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
     private final GroupCoordinator groupCoordinator;
     private final ClusterMetadataController metadataController;
     private final BrokerMetrics metrics;
+    private final SchemaRegistry schemaRegistry;
     private final ExecutorService executor;
     private final AtomicInteger activeWebSockets;
     private final AtomicInteger activeSseStreams;
@@ -63,6 +72,7 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
             GroupCoordinator groupCoordinator,
             ClusterMetadataController metadataController,
             BrokerMetrics metrics,
+            SchemaRegistry schemaRegistry,
             ExecutorService executor,
             AtomicInteger activeWebSockets,
             AtomicInteger activeSseStreams,
@@ -74,6 +84,7 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         this.groupCoordinator = groupCoordinator;
         this.metadataController = metadataController;
         this.metrics = metrics;
+        this.schemaRegistry = schemaRegistry;
         this.executor = executor;
         this.activeWebSockets = activeWebSockets;
         this.activeSseStreams = activeSseStreams;
@@ -236,6 +247,13 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
             }
             if (method == HttpMethod.GET) {
                 handleFetchOffsets(ctx, groupId, params);
+                return;
+            }
+        }
+
+        // /v1/schemas/...
+        if (segments.length >= 3 && "v1".equals(segments[0]) && "schemas".equals(segments[1])) {
+            if (handleSchemaRoutes(ctx, req, method, segments)) {
                 return;
             }
         }
@@ -413,8 +431,14 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
                 replicaManager.appendRecordsAsync(acks, batches).join();
 
         List<Map<String, Object>> offsets = new ArrayList<>();
+        boolean schemaError = false;
+        ErrorCode firstError = ErrorCode.NONE;
         for (Map.Entry<TopicPartition, ProduceResponse.PartitionProduceResult> e : results.entrySet()) {
             ProduceResponse.PartitionProduceResult pr = e.getValue();
+            if (pr.errorCode() == ErrorCode.SCHEMA_VALIDATION_FAILED || pr.errorCode() == ErrorCode.SCHEMA_NOT_FOUND) {
+                schemaError = true;
+                firstError = pr.errorCode();
+            }
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("topic", e.getKey().topic());
             row.put("partition", e.getKey().partition());
@@ -424,7 +448,14 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
             offsets.add(row);
         }
 
-        sendJson(ctx, HttpResponseStatus.OK, Map.of("offsets", offsets));
+        HttpResponseStatus status = schemaError ? HttpResponseStatus.UNPROCESSABLE_ENTITY : HttpResponseStatus.OK;
+        Map<String, Object> resp = new LinkedHashMap<>();
+        if (schemaError) {
+            resp.put("errorCode", firstError.name());
+            resp.put("message", firstError.description());
+        }
+        resp.put("offsets", offsets);
+        sendJson(ctx, status, resp);
     }
 
     private void handleFetchRecords(ChannelHandlerContext ctx, String topic, int partition, Map<String, List<String>> params) {
@@ -725,6 +756,13 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
                     } else {
                         row.put("value", null);
                     }
+                    if (r.headers() != null && !r.headers().isEmpty()) {
+                        Map<String, String> hdrMap = new LinkedHashMap<>();
+                        for (Header h : r.headers()) {
+                            hdrMap.put(h.key(), h.value() != null ? new String(h.value(), StandardCharsets.UTF_8) : null);
+                        }
+                        row.put("headers", hdrMap);
+                    }
                     list.add(row);
                     nextOffset = r.offset() + 1;
                 }
@@ -733,10 +771,171 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         return new FetchResultPage(ErrorCode.NONE, res.highWatermark(), nextOffset, list);
     }
 
+    private boolean handleSchemaRoutes(ChannelHandlerContext ctx, FullHttpRequest req, HttpMethod method, String[] segments) {
+        if (schemaRegistry == null) {
+            sendJsonError(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, "Schema registry is not enabled");
+            return true;
+        }
+
+        // GET /v1/schemas/subjects
+        if (segments.length == 3 && "subjects".equals(segments[2]) && method == HttpMethod.GET) {
+            sendJson(ctx, HttpResponseStatus.OK, Map.of("subjects", schemaRegistry.listSubjects()));
+            return true;
+        }
+
+        // GET /v1/schemas/ids/{id}
+        if (segments.length == 4 && "ids".equals(segments[2]) && method == HttpMethod.GET) {
+            int id = Integer.parseInt(segments[3]);
+            SchemaVersion sv = schemaRegistry.getById(id);
+            if (sv == null) {
+                sendJsonError(ctx, HttpResponseStatus.NOT_FOUND, "Schema ID not found: " + id);
+                return true;
+            }
+            sendJson(ctx, HttpResponseStatus.OK, schemaVersionToMap(sv));
+            return true;
+        }
+
+        // GET / PUT /v1/schemas/config
+        if (segments.length == 3 && "config".equals(segments[2])) {
+            if (method == HttpMethod.GET) {
+                sendJson(ctx, HttpResponseStatus.OK, Map.of("compatibilityLevel", schemaRegistry.getDefaultCompatibility().name()));
+                return true;
+            }
+            if (method == HttpMethod.PUT) {
+                Map<String, Object> body = parseJsonBody(req);
+                CompatibilityMode mode = CompatibilityMode.valueOf(JsonUtils.asString(body, "compatibility").toUpperCase(Locale.ROOT));
+                schemaRegistry.setDefaultCompatibility(mode);
+                sendJson(ctx, HttpResponseStatus.OK, Map.of("compatibility", mode.name()));
+                return true;
+            }
+        }
+
+        // GET / PUT /v1/schemas/config/{subject}
+        if (segments.length == 4 && "config".equals(segments[2])) {
+            String subject = decodeSegment(segments[3]);
+            if (method == HttpMethod.GET) {
+                sendJson(ctx, HttpResponseStatus.OK, Map.of("subject", subject, "compatibilityLevel", schemaRegistry.getCompatibility(subject).name()));
+                return true;
+            }
+            if (method == HttpMethod.PUT) {
+                Map<String, Object> body = parseJsonBody(req);
+                CompatibilityMode mode = CompatibilityMode.valueOf(JsonUtils.asString(body, "compatibility").toUpperCase(Locale.ROOT));
+                schemaRegistry.setCompatibility(subject, mode);
+                sendJson(ctx, HttpResponseStatus.OK, Map.of("subject", subject, "compatibility", mode.name()));
+                return true;
+            }
+        }
+
+        // GET / POST /v1/schemas/subjects/{subject}/versions
+        if (segments.length == 5 && "subjects".equals(segments[2]) && "versions".equals(segments[4])) {
+            String subject = decodeSegment(segments[3]);
+            if (method == HttpMethod.GET) {
+                sendJson(ctx, HttpResponseStatus.OK, Map.of("subject", subject, "versions", schemaRegistry.listVersions(subject)));
+                return true;
+            }
+            if (method == HttpMethod.POST) {
+                Map<String, Object> body = parseJsonBody(req);
+                String rawSchema = extractSchemaText(body);
+                String typeStr = JsonUtils.asString(body, "schemaType");
+                SchemaType type = typeStr != null ? SchemaType.valueOf(typeStr.toUpperCase(Locale.ROOT)) : SchemaType.JSON;
+                SchemaRegistry.RegisterResult res = schemaRegistry.register(subject, type, rawSchema);
+                if (res.errorCode() == ErrorCode.INCOMPATIBLE_SCHEMA) {
+                    sendJsonError(ctx, HttpResponseStatus.CONFLICT, res.errorMessage());
+                    return true;
+                }
+                if (res.errorCode() != ErrorCode.NONE) {
+                    sendJsonError(ctx, HttpResponseStatus.BAD_REQUEST, res.errorMessage());
+                    return true;
+                }
+                sendJson(ctx, HttpResponseStatus.CREATED, Map.of("id", res.id(), "version", res.version(), "subject", subject));
+                return true;
+            }
+        }
+
+        // GET /v1/schemas/subjects/{subject}/versions/{version}
+        if (segments.length == 6 && "subjects".equals(segments[2]) && "versions".equals(segments[4]) && method == HttpMethod.GET) {
+            String subject = decodeSegment(segments[3]);
+            String verStr = segments[5];
+            SchemaVersion sv = "latest".equalsIgnoreCase(verStr)
+                    ? schemaRegistry.getLatest(subject)
+                    : schemaRegistry.getBySubjectAndVersion(subject, Integer.parseInt(verStr));
+            if (sv == null) {
+                sendJsonError(ctx, HttpResponseStatus.NOT_FOUND, "Schema version not found for " + subject + ":" + verStr);
+                return true;
+            }
+            sendJson(ctx, HttpResponseStatus.OK, schemaVersionToMap(sv));
+            return true;
+        }
+
+        // POST /v1/schemas/subjects/{subject}/validate
+        if (segments.length == 5 && "subjects".equals(segments[2]) && "validate".equals(segments[4]) && method == HttpMethod.POST) {
+            String subject = decodeSegment(segments[3]);
+            Map<String, Object> body = parseJsonBody(req);
+            byte[] payload = decodeBytesField(body, "payload", "payloadBase64");
+            JsonSchemaValidator.ValidationResult valRes = schemaRegistry.validatePayload(subject, payload);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("valid", valRes.valid());
+            if (valRes.errorMessage() != null) resp.put("error", valRes.errorMessage());
+            sendJson(ctx, valRes.valid() ? HttpResponseStatus.OK : HttpResponseStatus.UNPROCESSABLE_ENTITY, resp);
+            return true;
+        }
+
+        // POST /v1/schemas/compatibility/subjects/{subject}/versions/{version}
+        if (segments.length == 7 && "compatibility".equals(segments[2]) && "subjects".equals(segments[3])
+                && "versions".equals(segments[5]) && method == HttpMethod.POST) {
+            String subject = decodeSegment(segments[4]);
+            String version = segments[6];
+            Map<String, Object> body = parseJsonBody(req);
+            String candidateSchema = extractSchemaText(body);
+            JsonSchemaValidator.CompatibilityResult compat =
+                    schemaRegistry.testCompatibility(subject, version, SchemaType.JSON, candidateSchema);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("isCompatible", compat.compatible());
+            if (compat.reason() != null) resp.put("reason", compat.reason());
+            sendJson(ctx, HttpResponseStatus.OK, resp);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static Map<String, Object> schemaVersionToMap(SchemaVersion sv) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", sv.id());
+        m.put("subject", sv.subject());
+        m.put("version", sv.version());
+        m.put("schemaType", sv.schemaType().name());
+        m.put("schema", sv.rawSchema());
+        m.put("createdAtMs", sv.createdAtMs());
+        return m;
+    }
+
+    private static String extractSchemaText(Map<String, Object> body) {
+        Object raw = body.get("schema");
+        if (raw == null) return null;
+        if (raw instanceof Map<?, ?> || raw instanceof List<?>) {
+            return JsonUtils.toJson(raw);
+        }
+        return String.valueOf(raw);
+    }
+
     private static Record toRecord(Map<String, Object> item) {
         byte[] keyBytes = decodeBytesField(item, "key", "keyBase64");
         byte[] valBytes = decodeBytesField(item, "value", "valueBase64");
-        return new Record(keyBytes, valBytes);
+        List<Header> headers = new ArrayList<>();
+        if (item.get("headers") instanceof Map<?, ?> hdrMap) {
+            for (Map.Entry<?, ?> e : hdrMap.entrySet()) {
+                String k = String.valueOf(e.getKey());
+                String v = e.getValue() != null ? String.valueOf(e.getValue()) : null;
+                headers.add(new Header(k, v));
+            }
+        }
+        if (item.containsKey("schemaId") && item.get("schemaId") != null) {
+            headers.add(new Header(SchemaConstants.SCHEMA_ID_HEADER, String.valueOf(item.get("schemaId"))));
+        }
+        return headers.isEmpty()
+                ? new Record(keyBytes, valBytes)
+                : new Record(-1L, System.currentTimeMillis(), keyBytes, valBytes, headers);
     }
 
     private static byte[] decodeBytesField(Map<String, Object> item, String textField, String base64Field) {
@@ -746,6 +945,9 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         }
         Object raw = item.get(textField);
         if (raw == null) return null;
+        if (raw instanceof Map<?, ?> || raw instanceof List<?>) {
+            return JsonUtils.toJson(raw).getBytes(StandardCharsets.UTF_8);
+        }
         return String.valueOf(raw).getBytes(StandardCharsets.UTF_8);
     }
 

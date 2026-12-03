@@ -17,6 +17,7 @@ import io.pulsemq.broker.BrokerConfig;
 import io.pulsemq.broker.GroupCoordinator;
 import io.pulsemq.broker.ReplicaManager;
 import io.pulsemq.broker.metrics.BrokerMetrics;
+import io.pulsemq.broker.schema.SchemaRegistry;
 import io.pulsemq.consensus.ClusterMetadataController;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,6 +42,7 @@ public class HttpGatewayServer implements Closeable {
     private final GroupCoordinator groupCoordinator;
     private final ClusterMetadataController metadataController;
     private final BrokerMetrics metrics;
+    private final SchemaRegistry schemaRegistry;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicInteger activeWebSockets = new AtomicInteger(0);
@@ -59,11 +61,23 @@ public class HttpGatewayServer implements Closeable {
             ClusterMetadataController metadataController,
             BrokerMetrics metrics
     ) {
+        this(config, replicaManager, groupCoordinator, metadataController, metrics, null);
+    }
+
+    public HttpGatewayServer(
+            BrokerConfig config,
+            ReplicaManager replicaManager,
+            GroupCoordinator groupCoordinator,
+            ClusterMetadataController metadataController,
+            BrokerMetrics metrics,
+            SchemaRegistry schemaRegistry
+    ) {
         this.config = config;
         this.replicaManager = replicaManager;
         this.groupCoordinator = groupCoordinator;
         this.metadataController = metadataController;
         this.metrics = metrics;
+        this.schemaRegistry = schemaRegistry;
     }
 
     public synchronized void start() throws InterruptedException {
@@ -97,6 +111,7 @@ public class HttpGatewayServer implements Closeable {
                                 groupCoordinator,
                                 metadataController,
                                 metrics,
+                                schemaRegistry,
                                 virtualExecutor,
                                 activeWebSockets,
                                 activeSseStreams,

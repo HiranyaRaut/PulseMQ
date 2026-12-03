@@ -1,5 +1,6 @@
 package io.pulsemq.broker.gateway;
 
+import io.pulsemq.common.JsonUtils;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 

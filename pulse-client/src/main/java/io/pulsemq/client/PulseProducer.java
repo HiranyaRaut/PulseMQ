@@ -201,7 +201,7 @@ public class PulseProducer implements Closeable {
 
         // Direct send mode
         RecordBatch.Builder builder = RecordBatch.builder(0L)
-                .append(new Record(record.key(), record.value()));
+                .append(new Record(-1L, System.currentTimeMillis(), record.key(), record.value(), record.headers()));
 
         if (inTransaction) {
             builder.producer(producerId, producerEpoch, 0)

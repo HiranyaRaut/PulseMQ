@@ -42,6 +42,8 @@ public class PulseServer implements Closeable {
     private final PulseRequestHandler requestHandler;
     private final io.pulsemq.broker.metrics.BrokerMetrics metrics;
     private final io.pulsemq.broker.metrics.PrometheusMetricsServer metricsServer;
+    private final io.pulsemq.broker.security.GatewayAuthService authService;
+    private final io.pulsemq.broker.agent.LagAdvisorAgent lagAdvisorAgent;
     private final io.pulsemq.broker.gateway.HttpGatewayServer gatewayServer;
 
     private EventLoopGroup bossGroup;
@@ -78,8 +80,10 @@ public class PulseServer implements Closeable {
         );
         this.metricsServer = config.metricsEnabled() ?
                 new io.pulsemq.broker.metrics.PrometheusMetricsServer(config.host(), config.metricsPort(), metrics) : null;
+        this.authService = new io.pulsemq.broker.security.GatewayAuthService(false);
+        this.lagAdvisorAgent = new io.pulsemq.broker.agent.LagAdvisorAgent(groupCoordinator, logManager);
         this.gatewayServer = config.gatewayEnabled() ?
-                new io.pulsemq.broker.gateway.HttpGatewayServer(config, replicaManager, groupCoordinator, metadataController, metrics, schemaRegistry) : null;
+                new io.pulsemq.broker.gateway.HttpGatewayServer(config, replicaManager, groupCoordinator, metadataController, metrics, schemaRegistry, authService, lagAdvisorAgent) : null;
         this.requestHandler = new PulseRequestHandler(config, replicaManager, groupCoordinator, transactionCoordinator, metadataController, metrics);
     }
 
@@ -209,6 +213,10 @@ public class PulseServer implements Closeable {
         return transactionCoordinator;
     }
 
+    public GroupCoordinator groupCoordinator() {
+        return groupCoordinator;
+    }
+
     public io.pulsemq.broker.schema.SchemaRegistry schemaRegistry() {
         return schemaRegistry;
     }
@@ -219,6 +227,14 @@ public class PulseServer implements Closeable {
 
     public io.pulsemq.broker.gateway.HttpGatewayServer gatewayServer() {
         return gatewayServer;
+    }
+
+    public io.pulsemq.broker.security.GatewayAuthService authService() {
+        return authService;
+    }
+
+    public io.pulsemq.broker.agent.LagAdvisorAgent lagAdvisorAgent() {
+        return lagAdvisorAgent;
     }
 
     public int gatewayPort() {
@@ -254,6 +270,7 @@ public class PulseServer implements Closeable {
 
         metadataController.close();
         raftNode.close();
+        lagAdvisorAgent.close();
         requestHandler.close();
         transactionCoordinator.close();
         replicaFetcherManager.close();

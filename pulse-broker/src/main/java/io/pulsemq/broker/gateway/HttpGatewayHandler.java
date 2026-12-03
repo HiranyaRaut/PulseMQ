@@ -12,9 +12,12 @@ import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.pulsemq.broker.BrokerConfig;
 import io.pulsemq.broker.GroupCoordinator;
 import io.pulsemq.broker.ReplicaManager;
+import io.pulsemq.broker.agent.LagAdvisorAgent;
 import io.pulsemq.broker.metrics.BrokerMetrics;
 import io.pulsemq.broker.schema.SchemaRegistry;
 import io.pulsemq.broker.schema.SchemaVersion;
+import io.pulsemq.broker.security.GatewayAuthService;
+import io.pulsemq.broker.security.Permission;
 import io.pulsemq.common.ErrorCode;
 import io.pulsemq.common.Header;
 import io.pulsemq.common.IsolationLevel;
@@ -41,6 +44,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 /**
  * Netty channel handler serving REST JSON APIs, Server-Sent Events (SSE),
@@ -49,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
 
     private static final Logger log = LoggerFactory.getLogger(HttpGatewayHandler.class);
+    private static final Pattern VALID_TOPIC_PATTERN = Pattern.compile("^[a-zA-Z0-9._-]{1,249}$");
 
     private final BrokerConfig config;
     private final ReplicaManager replicaManager;
@@ -56,6 +61,8 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
     private final ClusterMetadataController metadataController;
     private final BrokerMetrics metrics;
     private final SchemaRegistry schemaRegistry;
+    private final GatewayAuthService authService;
+    private final LagAdvisorAgent lagAdvisorAgent;
     private final ExecutorService executor;
     private final AtomicInteger activeWebSockets;
     private final AtomicInteger activeSseStreams;
@@ -73,6 +80,8 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
             ClusterMetadataController metadataController,
             BrokerMetrics metrics,
             SchemaRegistry schemaRegistry,
+            GatewayAuthService authService,
+            LagAdvisorAgent lagAdvisorAgent,
             ExecutorService executor,
             AtomicInteger activeWebSockets,
             AtomicInteger activeSseStreams,
@@ -85,6 +94,8 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         this.metadataController = metadataController;
         this.metrics = metrics;
         this.schemaRegistry = schemaRegistry;
+        this.authService = authService;
+        this.lagAdvisorAgent = lagAdvisorAgent;
         this.executor = executor;
         this.activeWebSockets = activeWebSockets;
         this.activeSseStreams = activeSseStreams;
@@ -167,24 +178,32 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
             return;
         }
 
-        if (method == HttpMethod.GET && ("/health".equals(path) || "/healthz".equals(path))) {
+        if (method == HttpMethod.GET && ("/health".equals(path) || "/healthz".equals(path) || "/readyz".equals(path))) {
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("status", "UP");
             body.put("brokerId", config.brokerId());
             body.put("gatewayPort", gatewayPort);
+            body.put("authEnabled", authService != null && authService.isEnabled());
             body.put("activeWebSockets", activeWebSockets.get());
             body.put("activeSseStreams", activeSseStreams.get());
             sendJson(ctx, HttpResponseStatus.OK, body);
             return;
         }
 
+        // Enforce API key / Bearer token authentication for all non-public endpoints when enabled
+        GatewayAuthService.Principal principal = authenticateHttp(ctx, req, qsd);
+        if (authService != null && authService.isEnabled() && principal == null) {
+            return;
+        }
+
         if ("/v1/topics".equals(path)) {
             if (method == HttpMethod.GET) {
+                if (!authorize(ctx, principal, Permission.CONSUME, "*")) return;
                 handleListTopics(ctx);
                 return;
             }
             if (method == HttpMethod.POST) {
-                handleCreateTopic(ctx, req);
+                handleCreateTopic(ctx, req, principal);
                 return;
             }
         }
@@ -193,11 +212,14 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         // /v1/topics/{topic}
         if (segments.length == 3 && "v1".equals(segments[0]) && "topics".equals(segments[1])) {
             String topic = decodeSegment(segments[2]);
+            if (!validateTopicOrRespond(ctx, topic)) return;
             if (method == HttpMethod.DELETE) {
+                if (!authorize(ctx, principal, Permission.TOPIC_ADMIN, topic)) return;
                 handleDeleteTopic(ctx, topic);
                 return;
             }
             if (method == HttpMethod.GET) {
+                if (!authorize(ctx, principal, Permission.CONSUME, topic)) return;
                 handleGetTopic(ctx, topic);
                 return;
             }
@@ -206,7 +228,9 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         // /v1/topics/{topic}/records
         if (segments.length == 4 && "v1".equals(segments[0]) && "topics".equals(segments[1]) && "records".equals(segments[3])) {
             String topic = decodeSegment(segments[2]);
+            if (!validateTopicOrRespond(ctx, topic)) return;
             if (method == HttpMethod.POST) {
+                if (!authorize(ctx, principal, Permission.PRODUCE, topic)) return;
                 handleProduceRecords(ctx, req, topic, null);
                 return;
             }
@@ -216,12 +240,16 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         if (segments.length == 6 && "v1".equals(segments[0]) && "topics".equals(segments[1])
                 && "partitions".equals(segments[3]) && "records".equals(segments[5])) {
             String topic = decodeSegment(segments[2]);
-            int partition = Integer.parseInt(segments[4]);
+            if (!validateTopicOrRespond(ctx, topic)) return;
+            int partition = parseNonNegativePartition(ctx, segments[4]);
+            if (partition < 0) return;
             if (method == HttpMethod.POST) {
+                if (!authorize(ctx, principal, Permission.PRODUCE, topic)) return;
                 handleProduceRecords(ctx, req, topic, partition);
                 return;
             }
             if (method == HttpMethod.GET) {
+                if (!authorize(ctx, principal, Permission.CONSUME, topic)) return;
                 handleFetchRecords(ctx, topic, partition, params);
                 return;
             }
@@ -231,8 +259,11 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         if (segments.length == 6 && "v1".equals(segments[0]) && "topics".equals(segments[1])
                 && "partitions".equals(segments[3]) && "stream".equals(segments[5])) {
             String topic = decodeSegment(segments[2]);
-            int partition = Integer.parseInt(segments[4]);
+            if (!validateTopicOrRespond(ctx, topic)) return;
+            int partition = parseNonNegativePartition(ctx, segments[4]);
+            if (partition < 0) return;
             if (method == HttpMethod.GET) {
+                if (!authorize(ctx, principal, Permission.CONSUME, topic)) return;
                 handleSseStream(ctx, topic, partition, params);
                 return;
             }
@@ -242,10 +273,12 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         if (segments.length == 4 && "v1".equals(segments[0]) && "consumers".equals(segments[1]) && "offsets".equals(segments[3])) {
             String groupId = decodeSegment(segments[2]);
             if (method == HttpMethod.POST) {
-                handleCommitOffsets(ctx, req, groupId);
+                handleCommitOffsets(ctx, req, groupId, principal);
                 return;
             }
             if (method == HttpMethod.GET) {
+                String topic = firstParam(params, "topic");
+                if (topic != null && !authorize(ctx, principal, Permission.CONSUME, topic)) return;
                 handleFetchOffsets(ctx, groupId, params);
                 return;
             }
@@ -253,7 +286,18 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
 
         // /v1/schemas/...
         if (segments.length >= 3 && "v1".equals(segments[0]) && "schemas".equals(segments[1])) {
+            Permission needed = (method == HttpMethod.GET || "validate".equals(segments[segments.length - 1])
+                    || "compatibility".equals(segments[2])) ? Permission.SCHEMA_READ : Permission.SCHEMA_WRITE;
+            if (!authorize(ctx, principal, needed, "*")) return;
             if (handleSchemaRoutes(ctx, req, method, segments)) {
+                return;
+            }
+        }
+
+        // /v1/agent/... (Human-in-the-loop Lag Advisor Agent)
+        if (segments.length >= 3 && "v1".equals(segments[0]) && "agent".equals(segments[1])) {
+            if (!authorize(ctx, principal, Permission.AGENT_ADMIN, "*")) return;
+            if (handleAgentRoutes(ctx, req, method, segments, principal)) {
                 return;
             }
         }
@@ -338,13 +382,15 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         return m;
     }
 
-    private void handleCreateTopic(ChannelHandlerContext ctx, FullHttpRequest req) {
+    private void handleCreateTopic(ChannelHandlerContext ctx, FullHttpRequest req, GatewayAuthService.Principal principal) {
         Map<String, Object> body = parseJsonBody(req);
         String name = JsonUtils.asString(body, "name");
-        if (name == null || name.isBlank()) {
-            sendJsonError(ctx, HttpResponseStatus.BAD_REQUEST, "Missing required 'name' field");
+        if (name == null || !VALID_TOPIC_PATTERN.matcher(name).matches()) {
+            sendJsonError(ctx, HttpResponseStatus.BAD_REQUEST,
+                    "Invalid or missing topic 'name' (must match [a-zA-Z0-9._-]{1,249})");
             return;
         }
+        if (!authorize(ctx, principal, Permission.TOPIC_ADMIN, name)) return;
         int partitions = body.containsKey("partitions") ? JsonUtils.asInt(body, "partitions") : config.defaultPartitions();
         short rf = body.containsKey("replicationFactor")
                 ? JsonUtils.asInt(body, "replicationFactor").shortValue()
@@ -544,7 +590,12 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         }
     }
 
-    private void handleCommitOffsets(ChannelHandlerContext ctx, FullHttpRequest req, String groupId) {
+    private void handleCommitOffsets(
+            ChannelHandlerContext ctx,
+            FullHttpRequest req,
+            String groupId,
+            GatewayAuthService.Principal principal
+    ) {
         Map<String, Object> body = parseJsonBody(req);
         List<Map<String, Object>> offsetsList = JsonUtils.asObjectList(body, "offsets");
         if (offsetsList == null) {
@@ -554,6 +605,7 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         Map<TopicPartition, OffsetCommitRequest.PartitionCommitData> map = new LinkedHashMap<>();
         for (Map<String, Object> item : offsetsList) {
             String topic = JsonUtils.asString(item, "topic");
+            if (!authorize(ctx, principal, Permission.CONSUME, topic)) return;
             int partition = item.containsKey("partition") ? JsonUtils.asInt(item, "partition") : 0;
             long offset = JsonUtils.asLong(item, "offset");
             String metadata = JsonUtils.asString(item, "metadata");
@@ -620,10 +672,11 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
     private void handleWsProduce(ChannelHandlerContext ctx, Map<String, Object> msg) {
         String requestId = JsonUtils.asString(msg, "requestId");
         String topic = JsonUtils.asString(msg, "topic");
-        if (topic == null || topic.isBlank()) {
-            sendWsJson(ctx, Map.of("type", "error", "message", "Missing 'topic' field"));
+        if (topic == null || !VALID_TOPIC_PATTERN.matcher(topic).matches()) {
+            sendWsJson(ctx, Map.of("type", "error", "message", "Invalid or missing 'topic' field"));
             return;
         }
+        if (!authorizeWs(ctx, Permission.PRODUCE, topic, requestId)) return;
         int partition = msg.containsKey("partition") && msg.get("partition") != null ? JsonUtils.asInt(msg, "partition") : 0;
         short acks = msg.containsKey("acks") && msg.get("acks") != null ? JsonUtils.asInt(msg, "acks").shortValue() : (short) 1;
         TopicPartition tp = new TopicPartition(topic, partition);
@@ -652,10 +705,11 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
 
     private void handleWsSubscribe(ChannelHandlerContext ctx, Map<String, Object> msg) {
         String topic = JsonUtils.asString(msg, "topic");
-        if (topic == null || topic.isBlank()) {
-            sendWsJson(ctx, Map.of("type", "error", "message", "Missing 'topic' field"));
+        if (topic == null || !VALID_TOPIC_PATTERN.matcher(topic).matches()) {
+            sendWsJson(ctx, Map.of("type", "error", "message", "Invalid or missing 'topic' field"));
             return;
         }
+        if (!authorizeWs(ctx, Permission.CONSUME, topic, null)) return;
         int partition = msg.containsKey("partition") && msg.get("partition") != null ? JsonUtils.asInt(msg, "partition") : 0;
         long startOffset = msg.containsKey("offset") && msg.get("offset") != null ? JsonUtils.asLong(msg, "offset") : 0L;
         IsolationLevel iso = parseIsolationLevel(JsonUtils.asString(msg, "isolation"));
@@ -899,6 +953,146 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
         return false;
     }
 
+    private boolean handleAgentRoutes(
+            ChannelHandlerContext ctx,
+            FullHttpRequest req,
+            HttpMethod method,
+            String[] segments,
+            GatewayAuthService.Principal principal
+    ) {
+        if (lagAdvisorAgent == null) {
+            sendJsonError(ctx, HttpResponseStatus.SERVICE_UNAVAILABLE, "Lag advisor agent is not enabled");
+            return true;
+        }
+
+        // GET /v1/agent/proposals
+        if (segments.length == 3 && "proposals".equals(segments[2]) && method == HttpMethod.GET) {
+            lagAdvisorAgent.evaluateLag();
+            List<Map<String, Object>> list = new ArrayList<>();
+            for (LagAdvisorAgent.AgentProposal p : lagAdvisorAgent.listProposals()) {
+                list.add(p.toMap());
+            }
+            sendJson(ctx, HttpResponseStatus.OK, Map.of(
+                    "agent", "LagAdvisorAgent",
+                    "lagThreshold", lagAdvisorAgent.lagThreshold(),
+                    "lastScanMs", lagAdvisorAgent.lastScanMs(),
+                    "proposals", list
+            ));
+            return true;
+        }
+
+        // POST /v1/agent/scan
+        if (segments.length == 3 && "scan".equals(segments[2]) && method == HttpMethod.POST) {
+            List<LagAdvisorAgent.AgentProposal> created = lagAdvisorAgent.evaluateLag();
+            List<Map<String, Object>> list = new ArrayList<>();
+            for (LagAdvisorAgent.AgentProposal p : created) {
+                list.add(p.toMap());
+            }
+            sendJson(ctx, HttpResponseStatus.OK, Map.of("createdCount", created.size(), "created", list));
+            return true;
+        }
+
+        // POST /v1/agent/proposals/{id}/approve or /reject
+        if (segments.length == 5 && "proposals".equals(segments[2]) && method == HttpMethod.POST) {
+            String proposalId = decodeSegment(segments[3]);
+            String decision = segments[4];
+            Map<String, Object> body = parseJsonBody(req);
+            String operator = principal != null ? principal.name() : JsonUtils.asString(body, "operator");
+            String note = JsonUtils.asString(body, "note");
+
+            Optional<LagAdvisorAgent.AgentProposal> result;
+            if ("approve".equals(decision)) {
+                result = lagAdvisorAgent.approveProposal(proposalId, operator, note);
+            } else if ("reject".equals(decision)) {
+                result = lagAdvisorAgent.rejectProposal(proposalId, operator, note);
+            } else {
+                return false;
+            }
+
+            if (result.isEmpty()) {
+                sendJsonError(ctx, HttpResponseStatus.NOT_FOUND, "Proposal not found: " + proposalId);
+                return true;
+            }
+            sendJson(ctx, HttpResponseStatus.OK, result.get().toMap());
+            return true;
+        }
+
+        return false;
+    }
+
+    private GatewayAuthService.Principal authenticateHttp(
+            ChannelHandlerContext ctx,
+            FullHttpRequest req,
+            QueryStringDecoder qsd
+    ) {
+        if (authService == null || !authService.isEnabled()) {
+            return null;
+        }
+        Optional<GatewayAuthService.Principal> principal = authService.authenticateRequest(req, qsd);
+        if (principal.isEmpty()) {
+            sendJsonError(ctx, HttpResponseStatus.UNAUTHORIZED, "Valid Bearer token or X-API-Key header required");
+            return null;
+        }
+        return principal.get();
+    }
+
+    private boolean authorize(
+            ChannelHandlerContext ctx,
+            GatewayAuthService.Principal principal,
+            Permission permission,
+            String topic
+    ) {
+        if (authService == null || !authService.isEnabled()) {
+            return true;
+        }
+        if (principal == null || !principal.hasPermission(permission, topic)) {
+            sendJsonError(ctx, HttpResponseStatus.FORBIDDEN,
+                    "Insufficient permission " + permission.name() + " for topic '" + topic + "'");
+            return false;
+        }
+        return true;
+    }
+
+    private boolean authorizeWs(ChannelHandlerContext ctx, Permission permission, String topic, String requestId) {
+        if (authService == null || !authService.isEnabled()) {
+            return true;
+        }
+        GatewayAuthService.Principal principal = ctx.channel().attr(GatewayAuthService.CHANNEL_PRINCIPAL_KEY).get();
+        if (principal == null || !principal.hasPermission(permission, topic)) {
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("type", "error");
+            err.put("status", 403);
+            err.put("errorCode", "FORBIDDEN");
+            if (requestId != null) err.put("requestId", requestId);
+            err.put("message", "Insufficient " + permission.name() + " permission for topic '" + topic + "'");
+            sendWsJson(ctx, err);
+            return false;
+        }
+        return true;
+    }
+
+    private boolean validateTopicOrRespond(ChannelHandlerContext ctx, String topic) {
+        if (topic == null || !VALID_TOPIC_PATTERN.matcher(topic).matches()) {
+            sendJsonError(ctx, HttpResponseStatus.BAD_REQUEST, "Invalid topic name: " + topic);
+            return false;
+        }
+        return true;
+    }
+
+    private int parseNonNegativePartition(ChannelHandlerContext ctx, String raw) {
+        try {
+            int p = Integer.parseInt(raw);
+            if (p < 0) {
+                sendJsonError(ctx, HttpResponseStatus.BAD_REQUEST, "Partition index must be >= 0");
+                return -1;
+            }
+            return p;
+        } catch (NumberFormatException e) {
+            sendJsonError(ctx, HttpResponseStatus.BAD_REQUEST, "Invalid partition number: " + raw);
+            return -1;
+        }
+    }
+
     private static Map<String, Object> schemaVersionToMap(SchemaVersion sv) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", sv.id());
@@ -1032,8 +1226,8 @@ public class HttpGatewayHandler extends SimpleChannelInboundHandler<Object> {
 
     private static void addCorsHeaders(HttpHeaders headers) {
         headers.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-        headers.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, DELETE, OPTIONS");
-        headers.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, Authorization");
+        headers.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, PUT, DELETE, OPTIONS");
+        headers.set(HttpHeaderNames.ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, Authorization, X-API-Key");
     }
 
     @Override

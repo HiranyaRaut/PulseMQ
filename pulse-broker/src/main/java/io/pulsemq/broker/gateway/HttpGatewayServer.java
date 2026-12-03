@@ -1,29 +1,31 @@
 package io.pulsemq.broker.gateway;
 
-import io.netty.bootstrap.ServerBootstrap;
-import io.netty.channel.Channel;
-import io.netty.channel.ChannelFuture;
-import io.netty.channel.ChannelInitializer;
-import io.netty.channel.ChannelOption;
-import io.netty.channel.EventLoopGroup;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.*;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
-import io.netty.handler.codec.http.HttpObjectAggregator;
-import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolConfig;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
 import io.pulsemq.broker.BrokerConfig;
 import io.pulsemq.broker.GroupCoordinator;
 import io.pulsemq.broker.ReplicaManager;
+import io.pulsemq.broker.agent.LagAdvisorAgent;
 import io.pulsemq.broker.metrics.BrokerMetrics;
 import io.pulsemq.broker.schema.SchemaRegistry;
+import io.pulsemq.broker.security.GatewayAuthService;
+import io.pulsemq.common.JsonUtils;
 import io.pulsemq.consensus.ClusterMetadataController;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.netty.bootstrap.ServerBootstrap;
 import java.io.Closeable;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -43,6 +45,8 @@ public class HttpGatewayServer implements Closeable {
     private final ClusterMetadataController metadataController;
     private final BrokerMetrics metrics;
     private final SchemaRegistry schemaRegistry;
+    private final GatewayAuthService authService;
+    private final LagAdvisorAgent lagAdvisorAgent;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicInteger activeWebSockets = new AtomicInteger(0);
@@ -72,12 +76,27 @@ public class HttpGatewayServer implements Closeable {
             BrokerMetrics metrics,
             SchemaRegistry schemaRegistry
     ) {
+        this(config, replicaManager, groupCoordinator, metadataController, metrics, schemaRegistry, null, null);
+    }
+
+    public HttpGatewayServer(
+            BrokerConfig config,
+            ReplicaManager replicaManager,
+            GroupCoordinator groupCoordinator,
+            ClusterMetadataController metadataController,
+            BrokerMetrics metrics,
+            SchemaRegistry schemaRegistry,
+            GatewayAuthService authService,
+            LagAdvisorAgent lagAdvisorAgent
+    ) {
         this.config = config;
         this.replicaManager = replicaManager;
         this.groupCoordinator = groupCoordinator;
         this.metadataController = metadataController;
         this.metrics = metrics;
         this.schemaRegistry = schemaRegistry;
+        this.authService = authService;
+        this.lagAdvisorAgent = lagAdvisorAgent;
     }
 
     public synchronized void start() throws InterruptedException {
@@ -104,6 +123,7 @@ public class HttpGatewayServer implements Closeable {
                     protected void initChannel(SocketChannel ch) {
                         ch.pipeline().addLast("httpCodec", new HttpServerCodec());
                         ch.pipeline().addLast("aggregator", new HttpObjectAggregator(16 * 1024 * 1024));
+                        ch.pipeline().addLast("wsAuth", new WebSocketAuthHandler(authService));
                         ch.pipeline().addLast("wsProtocol", new WebSocketServerProtocolHandler(wsConfig));
                         ch.pipeline().addLast("gatewayHandler", new HttpGatewayHandler(
                                 config,
@@ -112,6 +132,8 @@ public class HttpGatewayServer implements Closeable {
                                 metadataController,
                                 metrics,
                                 schemaRegistry,
+                                authService,
+                                lagAdvisorAgent,
                                 virtualExecutor,
                                 activeWebSockets,
                                 activeSseStreams,
@@ -163,5 +185,42 @@ public class HttpGatewayServer implements Closeable {
         }
         virtualExecutor.shutdownNow();
         log.info("PulseMQ HTTP & WebSocket Gateway stopped.");
+    }
+
+    /**
+     * Authenticates WebSocket upgrade requests (/v1/ws) prior to Netty handshake completion.
+     */
+    private static final class WebSocketAuthHandler extends ChannelInboundHandlerAdapter {
+        private final GatewayAuthService authService;
+
+        WebSocketAuthHandler(GatewayAuthService authService) {
+            this.authService = authService;
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+            if (msg instanceof FullHttpRequest req && authService != null && authService.isEnabled()) {
+                QueryStringDecoder qsd = new QueryStringDecoder(req.uri());
+                if (qsd.path().startsWith("/v1/ws")) {
+                    Optional<GatewayAuthService.Principal> principal = authService.authenticateRequest(req, qsd);
+                    if (principal.isEmpty()) {
+                        byte[] bytes = JsonUtils.toJson(Map.of(
+                                "error", "Unauthorized",
+                                "status", 401,
+                                "message", "WebSocket authentication required"
+                        )).getBytes(StandardCharsets.UTF_8);
+                        FullHttpResponse resp = new DefaultFullHttpResponse(
+                                HttpVersion.HTTP_1_1, HttpResponseStatus.UNAUTHORIZED, Unpooled.wrappedBuffer(bytes));
+                        resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=utf-8");
+                        resp.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, bytes.length);
+                        ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
+                        req.release();
+                        return;
+                    }
+                    ctx.channel().attr(GatewayAuthService.CHANNEL_PRINCIPAL_KEY).set(principal.get());
+                }
+            }
+            ctx.fireChannelRead(msg);
+        }
     }
 }

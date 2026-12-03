@@ -29,10 +29,42 @@ PulseMQ is designed with a zero-dependency core leveraging modern Java 21 featur
   - Durable offset persistence backed by internal committed logs (`__consumer_offsets`).
 - **Embedded Raft Consensus (`pulse-consensus`)**:
   - KRaft-style embedded consensus engine managing leader election, metadata log replication, and quorum commits.
+- **Transactions & Exactly-Once Semantics (`pulse-broker`, `pulse-storage`, `pulse-client`)**:
+  - Two-phase commit `TransactionCoordinator` (`INIT_PRODUCER_ID`, `ADD_PARTITIONS_TO_TXN`, `END_TXN`), epoch fencing, control markers (`COMMIT`/`ABORT`), Last Stable Offset (`LSO`), and `IsolationLevel.READ_COMMITTED`.
+- **WebSocket & Netty HTTP Gateway (`pulse-broker`)**:
+  - REST JSON endpoints (`/v1/topics`, `/v1/consumers`, `/v1/schemas`), HTTP chunked Server-Sent Events (`/stream`), bidirectional WebSocket (`/v1/ws`), and a WCAG 2.1 AA accessible Web Console (`GET /`).
+- **Schema Registry & Input Validation (`pulse-common`, `pulse-broker`, `pulse-client`)**:
+  - Disk-persisted `SchemaRegistry` (`__schemas/schemas.json`), pure-Java `JsonSchemaValidator` enforcing `NONE`/`BACKWARD`/`FORWARD`/`FULL` schema evolution, topic-name/bounds checks, and broker-level payload validation across TCP, REST, and WebSocket.
+- **Gateway Security & Least Privilege (`pulse-broker`)**:
+  - Constant-time SHA-256 token/API-key authentication (`Authorization: Bearer`, `X-API-Key`, `?token=`) with per-topic least-privilege ACLs (`PRODUCE`, `CONSUME`, `TOPIC_ADMIN`, `SCHEMA_READ`, `SCHEMA_WRITE`, `AGENT_ADMIN`).
+- **Observability & Human-in-the-Loop Lag Agent (`pulse-broker`, `observability/`)**:
+  - Built-in Prometheus/OpenMetrics HTTP exporter (`/metrics`, `/healthz`, `/readyz`), importable Grafana dashboard (`observability/grafana-pulsemq-dashboard.json`), and `LagAdvisorAgent` proposing consumer-lag remediations gated by explicit human operator approval.
 - **High-Throughput Client SDKs (`pulse-client`)**:
-  - Zero-allocation memory pooling (`BufferPool`) eliminating GC churn.
-  - Client-side micro-batching accumulator (`RecordAccumulator`) batching writes by `batchSize` and `lingerMs`.
-  - Non-blocking, asynchronous `PulseProducer` and `PulseConsumer` APIs.
+  - Zero-allocation memory pooling (`BufferPool`), micro-batching accumulator (`RecordAccumulator`), `PulseProducer`, `PulseConsumer`, and `SchemaRegistryClient`.
+
+---
+
+## 📊 Observability (Prometheus & Grafana)
+
+PulseMQ exposes `/metrics`, `/healthz`, and `/readyz` on port `9090` (configurable) and includes a ready-to-import Grafana dashboard at [`observability/grafana-pulsemq-dashboard.json`](observability/grafana-pulsemq-dashboard.json):
+
+![PulseMQ Grafana Dashboard](docs/grafana-dashboard.png)
+
+---
+
+## 🐳 Docker & CI/CD
+
+### Run with Docker
+```bash
+docker build -t pulsemq:latest .
+docker run --rm -p 9092:9092 -p 8080:8080 -p 9090:9090 \
+  -e PULSEMQ_AUTH_ENABLED=true \
+  -e PULSEMQ_API_KEYS="prod-key=producer:PRODUCE@orders;ops-key=admin:*@*" \
+  pulsemq:latest
+```
+
+### Continuous Integration
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `mvn -B verify` on JDK 21 (Temurin) across all 7 Maven modules and verifies the Docker container build on every push and pull request to `main`.
 
 ---
 
@@ -41,12 +73,18 @@ PulseMQ is designed with a zero-dependency core leveraging modern Java 21 featur
 ```text
 PulseMQ/
 ├── pom.xml
-├── pulse-common/      # Record format, RecordBatch, ByteUtils (CRC32C/Varints), ErrorCodes
+├── Dockerfile
+├── .github/workflows/ci.yml
+├── observability/
+│   └── grafana-pulsemq-dashboard.json
+├── docs/
+│   └── grafana-dashboard.png
+├── pulse-common/      # Record format, RecordBatch, ByteUtils, JsonUtils, JsonSchemaValidator
 ├── pulse-storage/     # SparseOffsetIndex, TimeIndex, LogSegment, PartitionLog, LogManager, LogCleaner
-├── pulse-protocol/    # Binary framing, request/response codecs, Netty server/client handlers
-├── pulse-consensus/   # Embedded Raft consensus module (RaftNode, RPCs, StateMachine)
-├── pulse-broker/      # PulseServer, PulseRequestHandler, ReplicaManager, ReplicaFetcherManager, GroupCoordinator
-└── pulse-client/      # PulseProducer, PulseConsumer, BufferPool, RecordAccumulator, NetworkClient
+├── pulse-protocol/    # Binary framing, request/response codecs (ApiKeys 0..13), Netty codecs
+├── pulse-consensus/   # Embedded Raft consensus module (RaftNode, ClusterMetadataController, StateMachine)
+├── pulse-broker/      # PulseServer, ReplicaManager, TransactionCoordinator, SchemaRegistry, GatewayAuthService, LagAdvisorAgent, HttpGatewayServer
+└── pulse-client/      # PulseProducer, PulseConsumer, SchemaRegistryClient, BufferPool, RecordAccumulator
 ```
 
 ---
@@ -57,9 +95,9 @@ PulseMQ/
 - Java 21 LTS (or later)
 - Apache Maven 3.9+
 
-### Build and Test
+### Build and Verify
 ```bash
-mvn clean test
+mvn clean verify
 ```
 
 ### Produce & Consume Example

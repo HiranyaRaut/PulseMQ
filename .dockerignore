@@ -1,0 +1,7 @@
+.git
+**/target
+pulsemq-data
+docs/*.pdf
+*.log
+.idea
+.vscode

@@ -1,0 +1,160 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "PulseMQ Prometheus Metrics Endpoint (/metrics)",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": true,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Cluster Brokers",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "pulsemq_cluster_brokers_count", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Topics",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "pulsemq_cluster_topics_count", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Under-Replicated Partitions",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "pulsemq_cluster_under_replicated_partitions", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Raft Term & Leader State",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "pulsemq_raft_current_term", "legendFormat": "Term", "refId": "A" },
+        { "expr": "pulsemq_raft_is_leader", "legendFormat": "Is Leader", "refId": "B" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Active Client Connections",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "pulsemq_active_connections", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Message Throughput (Messages/sec)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "sum by (topic) (rate(pulsemq_messages_in_total[1m]))", "legendFormat": "In - {{topic}}", "refId": "A" },
+        { "expr": "sum by (topic) (rate(pulsemq_messages_out_total[1m]))", "legendFormat": "Out - {{topic}}", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Network I/O Throughput (Bytes/sec)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "sum by (topic) (rate(pulsemq_bytes_in_total[1m]))", "legendFormat": "Bytes In - {{topic}}", "refId": "A" },
+        { "expr": "sum by (topic) (rate(pulsemq_bytes_out_total[1m]))", "legendFormat": "Bytes Out - {{topic}}", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "Bps" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Consumer Group Lag (LEO - Committed Offset)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "pulsemq_consumer_group_lag",
+          "legendFormat": "{{group}} / {{topic}}-{{partition}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Partition LEO vs High Watermark",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "pulsemq_partition_log_end_offset", "legendFormat": "LEO {{topic}}-{{partition}}", "refId": "A" },
+        { "expr": "pulsemq_partition_high_watermark", "legendFormat": "HW {{topic}}-{{partition}}", "refId": "B" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Broker RPC Request Rates & Errors",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "rate(pulsemq_produce_requests_total[1m])", "legendFormat": "Produce RPC/s", "refId": "A" },
+        { "expr": "rate(pulsemq_fetch_requests_total[1m])", "legendFormat": "Fetch RPC/s", "refId": "B" },
+        { "expr": "rate(pulsemq_produce_errors_total[1m])", "legendFormat": "Produce Errors/s", "refId": "C" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "JVM Heap Memory Utilization",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "pulsemq_jvm_heap_bytes_used", "legendFormat": "Heap Used", "refId": "A" },
+        { "expr": "pulsemq_jvm_heap_bytes_max", "legendFormat": "Heap Max", "refId": "B" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": ["pulsemq", "streaming", "prometheus", "raft"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "title": "PulseMQ Distributed Broker Telemetry",
+  "uid": "pulsemq-broker-telemetry",
+  "version": 1
+}
